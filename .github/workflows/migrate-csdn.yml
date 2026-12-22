@@ -43,6 +43,7 @@ permissions:
 jobs:
   migrate:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,7 +58,10 @@ jobs:
           cache-dependency-path: "scripts/requirements-csdn.txt"
 
       - name: Install dependencies
-        run: pip install -r scripts/requirements-csdn.txt
+        run: |
+          pip install -r scripts/requirements-csdn.txt
+          playwright install chromium
+          playwright install-deps chromium
 
       - name: Run CSDN migration script
         env:

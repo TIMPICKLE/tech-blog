@@ -4,22 +4,14 @@ CSDN 历史博客一键迁移到 TIMPICKLE/tech-blog 仓库脚本
 
 功能：
 1. 自动分页拉取指定 CSDN 用户的全部公开博文清单（支持按年份/起始日期/关键词/数量过滤）
-2. 双模式抓取正文：
-   - 默认公开模式（免 Cookie）：抓取文章 HTML 并清洗转换为标准 Markdown
-   - 无损作者模式（提供 --cookie-file 或环境变量 CSDN_COOKIE）：优先调用创作中心 API 获取原始 markdowncontent，
-     老富文本文章自动回退 HTML 转 Markdown
+2. 三层抓取策略（自动降级 + Cookie 复用）：
+   - 无损作者模式（提供 --cookie-file 或环境变量 CSDN_COOKIE）：优先调用创作中心 API 获取原始 markdowncontent
+   - 公开高速模式（默认）：使用 requests 抓取 https://blog.csdn.net/<user>/article/details/<id>
+   - 浏览器兜底模式（Playwright）：当遇到 HTTP 521（加速乐 JS 校验）、SSL 异常或未找到正文时，
+     自动启动无头 Chromium 完成校验、提取正文，并将校验后的 Cookie 同步回 requests 会话复用
 3. 自动处理 CSDN 图片防盗链：携带 Referer 下载图片到 assets/csdn-<articleId>/ 并重写为相对路径
-4. 自动按仓库规范写入 posts/csdn/YYYY-MM-DD-<articleId>-<slug>.md（或扁平写入 posts/），
+4. 自动按仓库规范写入 posts/csdn/YYYY-MM-DD-csdn-<articleId>-<slug>.md（或扁平写入 posts/），
    并幂等更新根目录 README.md 的「CSDN 历史归档」索引表
-
-快速开始（在 tech-blog 仓库根目录执行）：
-    pip install -r scripts/requirements-csdn.txt
-    # 先试跑 3 篇验证效果
-    python scripts/migrate_csdn.py --username dongnihao --limit 3
-    # 确认无误后全量迁移
-    python scripts/migrate_csdn.py --username dongnihao
-    # 如需无损拉取原始 Markdown（含仅粉丝可见/VIP 文章），导出浏览器 Cookie 到 cookie.txt 后运行：
-    python scripts/migrate_csdn.py --username dongnihao --cookie-file cookie.txt
 """
 
 from __future__ import annotations
@@ -30,12 +22,11 @@ import json
 import mimetypes
 import os
 import re
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -69,7 +60,7 @@ class ArticleMeta:
     post_date: str  # YYYY-MM-DD
     post_time_raw: str
     description: str
-    article_type: str  # original / repost / translation / unknown
+    article_type: str
     tags: list[str]
     categories: list[str]
 
@@ -78,7 +69,6 @@ class CSDNMarkdownConverter(MarkdownConverter):
     """针对 CSDN DOM 结构定制的 HTML -> Markdown 转换器。"""
 
     def convert_pre(self, el: Tag, text: str, parent_tags: set[str] | None = None) -> str:
-        # 提取代码语言（CSDN 常见 class: language-python / prism language-js / lang-sql）
         lang = ""
         code_el = el.find("code")
         target = code_el if isinstance(code_el, Tag) else el
@@ -91,7 +81,6 @@ class CSDNMarkdownConverter(MarkdownConverter):
                 lang = m.group(1).lower()
                 break
 
-        # 移除行号列表与复制按钮等 CSDN 注入元素
         for noise in el.select(".pre-numbering, .hljs-button, .signin, .copy-btn"):
             noise.decompose()
 
@@ -110,7 +99,6 @@ class CSDNMarkdownConverter(MarkdownConverter):
 
 def html_to_markdown(html: str) -> str:
     soup = BeautifulSoup(html, "lxml")
-    # 清理脚本、样式与 CSDN 常见装饰节点
     for sel in [
         "script",
         "style",
@@ -125,15 +113,12 @@ def html_to_markdown(html: str) -> str:
 
     converter = CSDNMarkdownConverter(heading_style="ATX", bullets="-")
     md = converter.convert_soup(soup)
-    # 压缩过多连续空行
     md = re.sub(r"\n{3,}", "\n\n", md)
     return md.strip()
 
 
 def sanitize_filename(title: str, max_len: int = 56) -> str:
-    """将标题转为 Windows/Git 安全的短文件名片段。"""
     s = title.strip()
-    # 移除 Windows 非法文件名字符和 Markdown 易混淆字符
     s = re.sub(r'[\\/:*?"<>|#\[\]`~^&+%=;!@$,，。！？：；（）()【】《》“”‘’\'"]+', "-", s)
     s = re.sub(r"\s+", "-", s)
     s = re.sub(r"-{2,}", "-", s).strip("-._ ")
@@ -145,7 +130,6 @@ def sanitize_filename(title: str, max_len: int = 56) -> str:
 
 
 def strip_csdn_watermark(url: str) -> str:
-    """尝试去掉 CSDN 图片 URL 中的水印/缩放 query 参数以获取原图。"""
     parsed = urlparse(url)
     if "csdnimg.cn" not in parsed.netloc:
         return url
@@ -171,17 +155,107 @@ def infer_image_ext(url: str, content_type: str | None) -> str:
     return ".png"
 
 
+class PlaywrightFetcher:
+    """按需懒加载无头 Chromium，用于自动通过 CSDN 521 加速乐 JS 校验。"""
+
+    def __init__(self, user_agent: str, cookie_str: str | None = None) -> None:
+        self.user_agent = user_agent
+        self.cookie_str = cookie_str
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+        self._unavailable = False
+
+    def _ensure_started(self) -> bool:
+        if self._unavailable:
+            return False
+        if self._page is not None:
+            return True
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            print("  [提示] 未安装 playwright，无法启用无头浏览器兜底。")
+            self._unavailable = True
+            return False
+
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+        )
+        self._context = self._browser.new_context(
+            user_agent=self.user_agent,
+            locale="zh-CN",
+            viewport={"width": 1280, "height": 800},
+        )
+        if self.cookie_str:
+            cookies = []
+            for part in self.cookie_str.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.strip().split("=", 1)
+                if k:
+                    cookies.append(
+                        {"name": k.strip(), "value": v.strip(), "domain": ".csdn.net", "path": "/"}
+                    )
+            if cookies:
+                try:
+                    self._context.add_cookies(cookies)
+                except Exception:
+                    pass
+        self._page = self._context.new_page()
+        return True
+
+    def fetch_html(self, url: str, timeout_ms: int = 25000) -> tuple[str, dict[str, str]]:
+        if not self._ensure_started():
+            raise RuntimeError("Playwright 不可用")
+        page = self._page
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        # 521 挑战会触发一次自动跳转/reload，这里轮询等待正文容器出现
+        try:
+            page.wait_for_selector(
+                "#content_views, .markdown_views, .htmledit_views",
+                timeout=15000,
+            )
+        except Exception:
+            # 某些挑战页需要稍微再等几秒
+            time.sleep(3)
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
+
+        html = page.content()
+        cookies_map: dict[str, str] = {}
+        for c in self._context.cookies():
+            if "csdn.net" in c.get("domain", ""):
+                cookies_map[c["name"]] = c["value"]
+        return html, cookies_map
+
+    def close(self) -> None:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+        finally:
+            if self._pw is not None:
+                self._pw.stop()
+            self._page = None
+            self._context = None
+            self._browser = None
+            self._pw = None
+
+
 class CSDNMigrator:
     def __init__(
         self,
         username: str,
         repo_root: Path,
         cookie: str | None = None,
-        delay: float = 0.8,
+        delay: float = 0.6,
         download_images: bool = True,
         strip_watermark: bool = True,
         overwrite: bool = False,
         archive_mode: str = "section",
+        use_playwright: bool = True,
+        max_consecutive_failures: int = 15,
     ) -> None:
         self.username = username
         self.repo_root = repo_root
@@ -191,6 +265,8 @@ class CSDNMigrator:
         self.strip_watermark = strip_watermark
         self.overwrite = overwrite
         self.archive_mode = archive_mode
+        self.use_playwright = use_playwright
+        self.max_consecutive_failures = max_consecutive_failures
 
         self.session = requests.Session()
         self.session.headers.update(
@@ -203,6 +279,12 @@ class CSDNMigrator:
         if self.cookie:
             self.session.headers["Cookie"] = self.cookie
 
+        self._pw_fetcher = PlaywrightFetcher(DEFAULT_UA, self.cookie) if use_playwright else None
+
+    def _sync_cookies(self, cookies_map: dict[str, str]) -> None:
+        for k, v in cookies_map.items():
+            self.session.cookies.set(k, v, domain=".csdn.net", path="/")
+
     def _get_with_retry(
         self, url: str, headers: dict[str, str] | None = None, timeout: int = 20, retries: int = 3
     ) -> requests.Response:
@@ -212,12 +294,17 @@ class CSDNMigrator:
                 resp = self.session.get(url, headers=headers, timeout=timeout)
                 if resp.status_code == 200:
                     return resp
+                # 521 属于加速乐 JS 校验，没必要原地重试 3 次，直接抛给上层切换 Playwright
+                if resp.status_code in (521, 403):
+                    resp.raise_for_status()
                 if resp.status_code in (429, 500, 502, 503, 504):
                     time.sleep(self.delay * (2**attempt))
                     continue
                 resp.raise_for_status()
             except requests.RequestException as e:
                 last_err = e
+                if "521" in str(e) or "403" in str(e) or "SSL" in str(e):
+                    raise
                 time.sleep(self.delay * attempt)
         raise RuntimeError(f"GET failed after {retries} attempts: {url} ({last_err})")
 
@@ -252,12 +339,13 @@ class CSDNMigrator:
                 m_date = re.match(r"(\d{4}-\d{2}-\d{2})", post_raw)
                 post_date = m_date.group(1) if m_date else "1970-01-01"
                 raw_type = str(item.get("type") or "").lower()
-                url = item.get("url") or f"https://blog.csdn.net/{self.username}/article/details/{aid}"
+                # 统一使用 blog.csdn.net 主域名，避免自定义二级域名（如 timpickle.blog.csdn.net）触发 TLS/521 异常
+                canonical_url = f"https://blog.csdn.net/{self.username}/article/details/{aid}"
                 articles.append(
                     ArticleMeta(
                         article_id=aid,
                         title=str(item.get("title") or f"untitled-{aid}").strip(),
-                        url=url,
+                        url=canonical_url,
                         post_date=post_date,
                         post_time_raw=post_raw,
                         description=str(item.get("description") or "").strip(),
@@ -273,15 +361,39 @@ class CSDNMigrator:
             page += 1
             time.sleep(self.delay)
 
-        # 去重并按发布日期降序排列
         dedup: dict[str, ArticleMeta] = {}
         for a in articles:
             dedup[a.article_id] = a
-        result = sorted(dedup.values(), key=lambda x: (x.post_date, x.article_id), reverse=True)
-        return result
+        return sorted(dedup.values(), key=lambda x: (x.post_date, x.article_id), reverse=True)
+
+    def _parse_article_html(self, html: str) -> tuple[str, list[str], list[str]]:
+        soup = BeautifulSoup(html, "lxml")
+
+        tags = [
+            a.get_text(strip=True)
+            for a in soup.select(".tags-box a.tag-link")
+            if a.get_text(strip=True)
+        ]
+        tags = list(dict.fromkeys(tags))
+
+        categories = [
+            span.get_text(strip=True)
+            for span in soup.select(".blog-tags-box .tag-link[data-report-click*='column']")
+            if span.get_text(strip=True)
+        ]
+        categories = list(dict.fromkeys(categories))
+
+        content_el = (
+            soup.select_one("#content_views")
+            or soup.select_one(".markdown_views")
+            or soup.select_one(".htmledit_views")
+        )
+        if content_el is None:
+            raise RuntimeError("未在页面中找到 #content_views（可能仍被校验拦截或需要登录权限）")
+
+        return html_to_markdown(str(content_el)), tags, categories
 
     def fetch_via_console_api(self, article_id: str) -> tuple[str, list[str], list[str]] | None:
-        """带 Cookie 时优先从创作中心接口拉取原始 markdowncontent。"""
         if not self.cookie:
             return None
         url = f"https://blog-console-api.csdn.net/v1/editor/getArticle?id={article_id}"
@@ -299,51 +411,41 @@ class CSDNMigrator:
             cats = [c.strip() for c in str(d.get("categories") or "").split(",") if c.strip()]
             md_raw = (d.get("markdowncontent") or "").strip()
             if md_raw:
-                # 清理 CSDN 编辑器独有的 @[toc] 语法
                 md_raw = re.sub(r"(?m)^\s*@\[toc\]\s*$", "", md_raw).strip()
                 return md_raw, tags, cats
             html_raw = (d.get("content") or "").strip()
             if html_raw:
                 return html_to_markdown(html_raw), tags, cats
         except Exception as e:
-            print(f"  [提示] 创作中心接口获取 {article_id} 失败，自动回退公开页面：{e}")
+            print(f"  [提示] 创作中心接口获取 {article_id} 失败，回退公开页面：{e}")
         return None
 
-    def fetch_via_public_html(self, meta: ArticleMeta) -> tuple[str, list[str], list[str]]:
-        """公开模式：抓取文章页 HTML 并提取 #content_views。"""
-        resp = self._get_with_retry(meta.url)
-        soup = BeautifulSoup(resp.text, "lxml")
+    def fetch_article_content(self, meta: ArticleMeta) -> tuple[str, list[str], list[str], str]:
+        # 1) 优先作者无损接口
+        res = self.fetch_via_console_api(meta.article_id)
+        if res is not None:
+            return res[0], res[1], res[2], "console-api"
 
-        tags = [
-            a.get_text(strip=True)
-            for a in soup.select(".tags-box a.tag-link")
-            if a.get_text(strip=True)
-        ]
-        # 去除 CSDN 放在标签列表里的分类重复项，简单去重保序
-        tags = list(dict.fromkeys(tags))
+        # 2) 公开 requests 抓取（最快）
+        try:
+            resp = self._get_with_retry(meta.url, retries=2)
+            md, tags, cats = self._parse_article_html(resp.text)
+            return md, tags, cats, "public-html"
+        except Exception as req_err:
+            if not self._pw_fetcher:
+                raise req_err
+            print(f"  [降级] requests 受阻 ({req_err.__class__.__name__})，切换 Playwright 过校验...")
 
-        categories = [
-            span.get_text(strip=True)
-            for span in soup.select(".blog-tags-box .tag-link[data-report-click*='column']")
-            if span.get_text(strip=True)
-        ]
-        categories = list(dict.fromkeys(categories))
-
-        content_el = (
-            soup.select_one("#content_views")
-            or soup.select_one(".markdown_views")
-            or soup.select_one(".htmledit_views")
-        )
-        if content_el is None:
-            raise RuntimeError("未在页面中找到 #content_views（可能需要 Cookie 权限或触发反爬验证）")
-
-        md = html_to_markdown(str(content_el))
-        return md, tags, categories
+        # 3) Playwright 兜底 + Cookie 回灌到 requests.Session
+        html, cookies_map = self._pw_fetcher.fetch_html(meta.url)
+        if cookies_map:
+            self._sync_cookies(cookies_map)
+        md, tags, cats = self._parse_article_html(html)
+        return md, tags, cats, "playwright"
 
     def localize_images(
         self, md_text: str, article_id: str, post_path: Path
     ) -> tuple[str, int, int]:
-        """下载正文中的外链图片到 assets/csdn-<id>/ 并替换为相对路径。"""
         if not self.download_images:
             return md_text, 0, 0
 
@@ -371,7 +473,6 @@ class CSDNMigrator:
             img_index += 1
             asset_dir.mkdir(parents=True, exist_ok=True)
 
-            # 优先尝试去水印 URL，失败再回退原始 URL
             candidates = [strip_csdn_watermark(clean_url)] if self.strip_watermark else []
             if clean_url not in candidates:
                 candidates.append(clean_url)
@@ -400,7 +501,6 @@ class CSDNMigrator:
             fail_count += 1
             return raw_url
 
-        # 1) 替换 Markdown 图片 ![alt](url "title")
         md_img_pattern = re.compile(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)')
 
         def replace_md_img(match: re.Match[str]) -> str:
@@ -412,7 +512,6 @@ class CSDNMigrator:
 
         updated = md_img_pattern.sub(replace_md_img, md_text)
 
-        # 2) 替换残留的 HTML <img src="...">
         html_img_pattern = re.compile(r'(<img\b[^>]*?\bsrc=["\'])([^"\']+)(["\'][^>]*>)', re.I)
 
         def replace_html_img(match: re.Match[str]) -> str:
@@ -453,9 +552,8 @@ class CSDNMigrator:
 
         content = readme_path.read_text(encoding="utf-8")
 
-        # 扫描磁盘上全部已迁移的 posts/csdn/*.md，确保增量运行时索引完整
-        all_rows: list[tuple[str, str, str, str]] = []
         if self.archive_mode == "section":
+            all_rows: list[tuple[str, str, str, str]] = []
             csdn_dir = self.repo_root / "posts" / "csdn"
             if csdn_dir.exists():
                 for md_file in sorted(csdn_dir.glob("*.md"), reverse=True):
@@ -471,7 +569,6 @@ class CSDNMigrator:
                         else "`CSDN`"
                     )
                     rel_link = f"./posts/csdn/{md_file.name}"
-                    # 转义表格竖线
                     safe_title = title.replace("|", "\\|")
                     all_rows.append((date_str, safe_title, rel_link, tags_str))
 
@@ -501,7 +598,6 @@ class CSDNMigrator:
             readme_path.write_text(new_content, encoding="utf-8")
             print(f"[索引] 已更新 README.md 中的「CSDN 历史归档」（共 {len(all_rows)} 篇）")
         else:
-            # flat 模式：追加未出现在 README.md 中的文章行到现有表格末尾
             added = 0
             new_lines = []
             for rec in migrated_records:
@@ -550,62 +646,75 @@ class CSDNMigrator:
         migrated: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         skipped = 0
+        consecutive_failures = 0
         total_imgs_ok = 0
         total_imgs_fail = 0
 
-        for idx, meta in enumerate(articles, 1):
-            post_path = self.build_post_path(meta)
-            post_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            for idx, meta in enumerate(articles, 1):
+                post_path = self.build_post_path(meta)
+                post_path.parent.mkdir(parents=True, exist_ok=True)
 
-            if post_path.exists() and not self.overwrite:
-                print(f"[{idx}/{len(articles)}] 跳过已存在：{post_path.name}")
-                skipped += 1
-                continue
+                if post_path.exists() and not self.overwrite:
+                    print(f"[{idx}/{len(articles)}] 跳过已存在：{post_path.name}")
+                    skipped += 1
+                    continue
 
-            print(f"[{idx}/{len(articles)}] 正在抓取：{meta.post_date} | {meta.title}")
-            try:
-                res = self.fetch_via_console_api(meta.article_id)
-                source_mode = "console-api"
-                if res is None:
-                    res = self.fetch_via_public_html(meta)
-                    source_mode = "public-html"
+                print(f"[{idx}/{len(articles)}] 正在抓取：{meta.post_date} | {meta.title}")
+                try:
+                    body_md, tags, cats, source_mode = self.fetch_article_content(meta)
+                    meta.tags = tags
+                    meta.categories = cats
 
-                body_md, tags, cats = res
-                meta.tags = tags
-                meta.categories = cats
+                    body_md, img_ok, img_fail = self.localize_images(
+                        body_md, meta.article_id, post_path
+                    )
+                    total_imgs_ok += img_ok
+                    total_imgs_fail += img_fail
 
-                body_md, img_ok, img_fail = self.localize_images(body_md, meta.article_id, post_path)
-                total_imgs_ok += img_ok
-                total_imgs_fail += img_fail
+                    final_md = self.render_markdown_document(meta, body_md)
+                    post_path.write_text(final_md, encoding="utf-8")
 
-                final_md = self.render_markdown_document(meta, body_md)
-                post_path.write_text(final_md, encoding="utf-8")
+                    migrated.append(
+                        {
+                            "article_id": meta.article_id,
+                            "date": meta.post_date,
+                            "title": meta.title,
+                            "file": str(post_path.relative_to(self.repo_root)).replace("\\", "/"),
+                            "tags": meta.tags,
+                            "mode": source_mode,
+                            "images_ok": img_ok,
+                            "images_fail": img_fail,
+                        }
+                    )
+                    consecutive_failures = 0
+                    print(
+                        f"    ✓ 完成 ({source_mode}) | 图片成功 {img_ok}, 失败 {img_fail} -> {post_path.name}"
+                    )
+                except Exception as e:
+                    consecutive_failures += 1
+                    print(f"    ✗ 失败：{e}")
+                    failed.append(
+                        {
+                            "article_id": meta.article_id,
+                            "title": meta.title,
+                            "url": meta.url,
+                            "error": str(e),
+                        }
+                    )
+                    if (
+                        self.max_consecutive_failures > 0
+                        and consecutive_failures >= self.max_consecutive_failures
+                    ):
+                        print(
+                            f"\n[熔断] 连续失败已达 {consecutive_failures} 篇，提前终止以节省时间。"
+                        )
+                        break
 
-                migrated.append(
-                    {
-                        "article_id": meta.article_id,
-                        "date": meta.post_date,
-                        "title": meta.title,
-                        "file": str(post_path.relative_to(self.repo_root)).replace("\\", "/"),
-                        "tags": meta.tags,
-                        "mode": source_mode,
-                        "images_ok": img_ok,
-                        "images_fail": img_fail,
-                    }
-                )
-                print(f"    ✓ 完成 ({source_mode}) | 图片成功 {img_ok}, 失败 {img_fail} -> {post_path.name}")
-            except Exception as e:
-                print(f"    ✗ 失败：{e}")
-                failed.append(
-                    {
-                        "article_id": meta.article_id,
-                        "title": meta.title,
-                        "url": meta.url,
-                        "error": str(e),
-                    }
-                )
-
-            time.sleep(self.delay)
+                time.sleep(self.delay)
+        finally:
+            if self._pw_fetcher is not None:
+                self._pw_fetcher.close()
 
         self.update_readme(migrated)
 
@@ -619,8 +728,7 @@ class CSDNMigrator:
             f"新增成功：{len(migrated)} 篇\n"
             f"跳过已存：{skipped} 篇\n"
             f"失败篇数：{len(failed)} 篇\n"
-            f"图片下载：成功 {total_imgs_ok} 张，失败 {total_imgs_fail} 张\n"
-            f"下一步：执行 `git status` 检查无误后 `git add . && git commit -m 'docs: migrate CSDN blog posts' && git push`"
+            f"图片下载：成功 {total_imgs_ok} 张，失败 {total_imgs_fail} 张"
         )
 
 
@@ -632,11 +740,7 @@ def parse_args() -> argparse.Namespace:
         default=str(Path(__file__).resolve().parent.parent),
         help="tech-blog 仓库根目录（默认自动定位为 scripts/ 上级目录）",
     )
-    parser.add_argument(
-        "--cookie-file",
-        default=None,
-        help="可选：存放浏览器 CSDN Cookie 字符串的文本文件路径（用于无损拉取原始 markdowncontent）",
-    )
+    parser.add_argument("--cookie-file", default=None, help="可选：存放浏览器 CSDN Cookie 的文件路径")
     parser.add_argument(
         "--archive-mode",
         choices=["section", "flat"],
@@ -645,11 +749,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--since", default=None, help="仅迁移该日期及之后的文章，格式 YYYY-MM-DD")
     parser.add_argument("--keyword", default=None, help="仅迁移标题或摘要包含该关键词的文章")
-    parser.add_argument("--limit", type=int, default=None, help="最多迁移前 N 篇（建议先 --limit 3 试跑）")
-    parser.add_argument("--delay", type=float, default=0.8, help="每次请求间隔秒数（默认 0.8）")
+    parser.add_argument("--limit", type=int, default=None, help="最多迁移前 N 篇")
+    parser.add_argument("--delay", type=float, default=0.6, help="每次请求间隔秒数（默认 0.6）")
     parser.add_argument("--no-images", action="store_true", help="不下载图片，保留原始外链")
-    parser.add_argument("--keep-watermark", action="store_true", help="保留 CSDN 图片 URL 的水印参数")
+    parser.add_argument("--keep-watermark", action="store_true", help="保留 CSDN 图片水印参数")
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的 Markdown 与图片")
+    parser.add_argument("--no-playwright", action="store_true", help="禁用 Playwright 浏览器兜底")
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=15,
+        help="连续失败达到多少篇时提前熔断（默认 15，0 为不熔断）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="仅拉取并打印文章清单，不写文件")
     return parser.parse_args()
 
@@ -669,6 +780,8 @@ def main() -> None:
         strip_watermark=not args.keep_watermark,
         overwrite=args.overwrite,
         archive_mode=args.archive_mode,
+        use_playwright=not args.no_playwright,
+        max_consecutive_failures=args.max_consecutive_failures,
     )
     migrator.run(
         since=args.since,

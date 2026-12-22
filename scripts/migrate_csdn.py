@@ -586,12 +586,9 @@ class CSDNMigrator:
             block = "\n".join(table_lines)
 
             if ARCHIVE_START in content and ARCHIVE_END in content:
-                new_content = re.sub(
-                    rf"{re.escape(ARCHIVE_START)}.*?{re.escape(ARCHIVE_END)}",
-                    block,
-                    content,
-                    flags=re.S,
-                )
+                start_idx = content.index(ARCHIVE_START)
+                end_idx = content.index(ARCHIVE_END) + len(ARCHIVE_END)
+                new_content = content[:start_idx] + block + content[end_idx:]
             else:
                 new_content = content.rstrip() + "\n\n" + block + "\n"
 

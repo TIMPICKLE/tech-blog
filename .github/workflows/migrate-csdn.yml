@@ -1,0 +1,105 @@
+name: Migrate CSDN Blog Posts
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: "CSDN 用户名"
+        required: true
+        default: "dongnihao"
+        type: string
+      archive_mode:
+        description: "归档方式（section=单独放 posts/csdn/ 和归档区块；flat=混入主目录）"
+        required: true
+        default: "section"
+        type: choice
+        options:
+          - section
+          - flat
+      limit:
+        description: "最多迁移篇数（留空=全量迁移，建议首次填 3 试跑）"
+        required: false
+        default: ""
+        type: string
+      since:
+        description: "仅迁移该日期及之后的文章（YYYY-MM-DD，留空=不限）"
+        required: false
+        default: ""
+        type: string
+      keyword:
+        description: "仅迁移标题/摘要包含该关键词的文章（留空=不限）"
+        required: false
+        default: ""
+        type: string
+      overwrite:
+        description: "是否覆盖已存在的文章和图片"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "scripts/requirements-csdn.txt"
+
+      - name: Install dependencies
+        run: pip install -r scripts/requirements-csdn.txt
+
+      - name: Run CSDN migration script
+        env:
+          CSDN_COOKIE: ${{ secrets.CSDN_COOKIE }}
+          INPUT_USERNAME: ${{ inputs.username }}
+          INPUT_ARCHIVE_MODE: ${{ inputs.archive_mode }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_SINCE: ${{ inputs.since }}
+          INPUT_KEYWORD: ${{ inputs.keyword }}
+          INPUT_OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          args=(--username "$INPUT_USERNAME" --archive-mode "$INPUT_ARCHIVE_MODE")
+          if [ -n "$INPUT_LIMIT" ]; then
+            args+=(--limit "$INPUT_LIMIT")
+          fi
+          if [ -n "$INPUT_SINCE" ]; then
+            args+=(--since "$INPUT_SINCE")
+          fi
+          if [ -n "$INPUT_KEYWORD" ]; then
+            args+=(--keyword "$INPUT_KEYWORD")
+          fi
+          if [ "$INPUT_OVERWRITE" = "true" ]; then
+            args+=(--overwrite)
+          fi
+          python scripts/migrate_csdn.py "${args[@]}"
+
+      - name: Upload failure log if any
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: csdn-migrate-failed-log
+          path: .csdn_migrate_failed.json
+          if-no-files-found: ignore
+
+      - name: Commit and push migrated posts
+        run: |
+          git config user.name "Dong Nihao"
+          git config user.email "NIHAODONG1621@gmail.com"
+          git add posts/ assets/ README.md
+          if git diff --cached --quiet; then
+            echo "No new changes to commit."
+            exit 0
+          fi
+          git commit -m "docs: migrate CSDN blog posts via GitHub Actions"
+          git push origin HEAD:main

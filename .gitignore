@@ -1,0 +1,3 @@
+# CSDN 迁移脚本本地临时文件（防止误提交 Cookie）
+cookie.txt
+.csdn_migrate_failed.json

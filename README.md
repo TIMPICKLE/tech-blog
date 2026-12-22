@@ -19,3 +19,15 @@
 | 2026-11-25 | [Agent 记忆的构成要素（The components of agent memory）](./posts/2026-11-25-agent-memory-components.md) | `Agent Memory`, `Dreaming`, `Context Engineering`, `译文+解读` |
 | 2026-11-25 | [用动态工作流实现 Agent “做梦”机制（Dreaming with a dynamic workflow）](./posts/2026-11-25-dreaming-with-dynamic-workflow.md) | `Claude Managed Agents`, `Dynamic Workflow`, `Memory Store`, `译文+解读` |
 | 2026-11-25 | [用动态工作流构建知识 Wiki（Knowledge wiki with a dynamic workflow）](./posts/2026-11-25-knowledge-wiki-with-dynamic-workflow.md) | `Knowledge Wiki`, `Dynamic Workflow`, `Agentic Retrieval`, `译文+解读` |
+
+<!-- CSDN_ARCHIVE_START -->
+
+## CSDN 历史归档（共 3 篇）
+
+| 日期 | 标题 | 标签 |
+|---|---|---|
+| 2026-09-04 | [Agent 的未来属于 Harness，而不只是更强的模型](./posts/csdn/2026-09-04-csdn-164369841-Agent-的未来属于-Harness-而不只是更强的模型.md) | `CSDN` |
+| 2026-08-12 | [AI 智能体评测解密：如何为 Agent 构建可靠、可演进的评测体系](./posts/csdn/2026-08-12-csdn-163698527-AI-智能体评测解密-如何为-Agent-构建可靠、可演进的评测体系.md) | `CSDN` |
+| 2026-07-23 | [从 Anthropic 的 harness 文章回看 Pi：它真正缺的是什么，真正强的又是什么](./posts/csdn/2026-07-23-csdn-163139729-从-Anthropic-的-harness-文章回看-Pi-它真正缺的是什么-真正强的又是什么.md) | `CSDN` |
+
+<!-- CSDN_ARCHIVE_END -->

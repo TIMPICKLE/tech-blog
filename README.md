@@ -11,6 +11,7 @@
 
 | 日期 | 标题 | 关键词 |
 |---|---|---|
+| 2026-12-22 | [给 Agent 建个人知识库怎么选？从 Obsidian 文档图谱到 Claude 实体关系图谱的逻辑与场景拆解](./posts/2026-12-22-agent-personal-knowledge-base-obsidian-vs-claude-kg.md) | `Personal Knowledge Base`, `Obsidian`, `Knowledge Graph`, `Agentic Search` |
 | 2026-12-22 | [用 Claude 构建知识图谱：从非结构化文本到多跳图谱问答（Knowledge graph construction with Claude）](./posts/2026-12-22-knowledge-graph-construction.md) | `Knowledge Graph`, `Structured Outputs`, `Entity Resolution`, `译文+解读` |
 | 2026-12-22 | [基于向量嵌入的工具搜索：让 Claude 扩展到数千个工具（Tool search with embeddings）](./posts/2026-12-22-tool-search-with-embeddings.md) | `Tool Search`, `Embeddings`, `Context Engineering`, `译文+解读` |
 | 2026-12-16 | [用动态工作流规模化编排 Subagent（Orchestrate subagents at scale with dynamic workflows）](./posts/2026-12-16-orchestrate-subagents-with-dynamic-workflows.md) | `Claude Agent SDK`, `Dynamic Workflows`, `Multi-Agent`, `译文+解读` |

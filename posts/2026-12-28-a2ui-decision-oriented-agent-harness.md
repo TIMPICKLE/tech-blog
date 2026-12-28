@@ -300,13 +300,136 @@ console.log(cases.length + ' cases passed');
 
 ---
 
-## 7. 回到 Playbook Studio 和 DevOps Agent Chassis
+## 7. 回到 Playbook Studio：我们已经在实践 A2UI 背后的思想了吗？
 
 前阵子在 [Playbook Studio](https://github.com/TIMPICKLE/playbook-studio-web) 的识图复盘中，我讨论过[什么时候用 Loop Agent，什么时候写固定流程](./2026-12-06-playbook-studio-loop-agent-vs-workflow.md)。当时把「看懂图片」留给多模态模型，把几何旋转、坐标换算与数据校验交给代码。
 
-A2UI 的案例可以看作这条思路在交互层的延伸：让 Agent 提供语义，让已有组件完成编排和渲染。如果设计师定义好了战术导入预览、错误提示、动画操作的常用模板，展示结果不必无约束地生成。但是否适合某种模板仍可能需要模型判断，且图像识别结果也不一定准确。不能将固定渲染误认为整个识图链路已经确定性。
+这一次回头看目前的 AI 战术板助手，会发现还存在一个更直接的对应：**我们已经把许多原来只能靠人操作界面的能力，变成了 Agent 可发现、可调用、可验证的领域命令。模型既不需要写绘图代码，也不必设计结果界面。**
 
-在公开的 [devops-agent-chassis](https://github.com/TIMPICKLE/devops-agent-chassis) 中，已有一些可以对照的概念：
+下面的分析基于 Playbook Studio 在本文更新时的 [main 源码快照](https://github.com/TIMPICKLE/playbook-studio-web/tree/92b75fb9c2d04362d4da411916b1fcb242683a4e)，不是对未来版本的假设，也不代表本项目已经接入 A2UI 协议。
+
+### 7.1 第一步：把按钮和编辑行为变成共享命令
+
+以前让 Agent 修改一个复杂应用，很容易想到让它操作界面（点击、拖动、输入），或者干脆让它生成一段代码。Playbook Studio 的做法不同：把图面、工作区、本机视图和浏览器交互这几类能力抽象成具有明确参数、语义和执行边界的命令。
+
+[共享命令架构说明](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/docs/EDITOR_COMMAND_ARCHITECTURE.md) 与当前实现可以对应：
+
+| 能力 | 已有真实接口 | 确定性代码的职责 |
+|---|---|---|
+| 修改当前战术 | route、move_player、defense_formation 等 | 路线几何、对象引用、完整校验、预览 |
+| 操作战术本 | play_create、play_duplicate 等 | 变更计划、确认、单次事务和撤销 |
+| 控制现有界面 | playback_set、view_set 等 | 宿主执行现有控件，并返回实际状态 |
+| 文件相关操作 | export_request、print_request 等 | 打开真实浏览器流程，等待用户完成 |
+
+[editor-capabilities.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/editor-capabilities.js#L14-L38) 按当前场景描述能力是否可用，例如只读工作区或纯参考图会限制相关操作。[assistant-tools.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-tools.js#L103-L116) 提供 list_capabilities 和 get_command_schema，模型可以先发现真实能力，再读取权威参数定义，而不是凭提示词猜测工具。
+
+重要的是：手动按钮和 AI 提案使用共享的领域逻辑。一个删除引用或改变路线的规则不应该在按钮中写一份、在 Agent 代码中另外写一份。接口的可发现性也不等于写入授权。
+
+### 7.2 一个实际的命令链路：让 X 改跑 12 码 Post
+
+例如教练说：「把 X 的路线改成 12 码 Post。」
+
+Agent 查阅板上球员和已有路线，选择语义 route 命令、填入参数。以下是符合实际 schema 的示意请求，其中两个 ID 为虚构值，真实运行必须使用当时查到的对象 ID：
+
+```json
+{
+  "operations": [
+    {
+      "kind": "route",
+      "playerId": "player_x_example",
+      "routeId": "existing_route_example",
+      "concept": "post",
+      "depthYards": 12
+    }
+  ]
+}
+```
+
+[assistant-schema.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-schema.js#L9-L22) 对语义路线的类型采用固定枚举，规定深度范围，并拒绝与路线概念相冲突的折向。模型不需要自己计算一组折点，也不需要输出一段 SVG 或 Canvas 绘图代码。
+
+[assistant-operations.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-operations.js#L56-L79) 的 routePoints 会按照当前场上的起点、横向参照（唯一进攻中锋，否则场地中线）、码数和路线概念计算几何：Post 路线由直线段到指定深度的折点，再向内切。这里的 12 码是请求的路线折点深度（不是整条折线路径长度，也不是最终落点的纵深）；场地边界可能裁剪实际形状，[预览返回的实际测量值](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-proposal.js#L107-L124)可供模型检查。
+
+```mermaid
+sequenceDiagram
+    participant U as 教练
+    participant A as LangGraph Agent
+    participant T as 工具与命令注册表
+    participant G as 领域执行器
+    participant S as 编辑器宿主
+    U->>A: 把 X 的路线改成 12 码 Post
+    A->>T: 读取图面，必要时获取 schema 与验证对象 ID
+    T-->>A: 真实球员、路线、参数约束
+    A->>T: preview_edit（完整操作组）
+    T->>G: proposeEdit：校验参数、计算几何、验证新战术
+    G-->>T: 变更清单、实际尺寸与对象 ID
+    T-->>A: 试算证据
+    A->>T: submit_result（同一完整操作组）
+    A->>A: 校验结果类型、引用与试算证据
+    A-->>S: 校验后的 edit 提案
+    S-->>U: 在已有球场渲染预览
+    U->>S: 确认应用
+    S->>S: 重新检查范围和状态，必要时重算并重新确认
+    S-->>U: 单次编辑事务，可按历史撤销
+```
+
+图 5（自绘、根据真实源码整理）：简化了工具选择、冲突检查和失败处理。模型提交的是提案而非已完成的编辑；如果状态变化导致重新预览，原来的确认并不能自动应用一个已经不同的结果。
+
+这里每个环节都有可核对的实现：
+
+- [preview_edit](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-tools.js#L167-L176) 检查操作与引用，调用 proposeEdit，并以操作组为键记录试算证据。
+- [proposeEdit](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-proposal.js#L55-L69) 对原战术和操作进行校验，再执行完整操作组；buildOperations 对最终战术执行 validatePlay。
+- [validateBoardReply](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-harness.js#L32-L66) 拒绝未完成对应预览的编辑提案，而不是仅靠模型承诺已经检查。
+- [app.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/app.js#L1095-L1147) 在编辑器中呈现暂存草稿；应用前核对最新状态和权限，如需重新计算则返回新预览，否则以一次编辑事务写入。
+
+所以，这一部分已经很符合「让模型选有语义的操作、把几何和实际执行留给程序」的思想。它不是把所有操作做成固定流程：面对一串复杂且开放的变更，LLM 仍可以在 Loop 内自主选择多个命令并根据结果修正。
+
+### 7.3 第二步：结果本身已经是有限类型，界面由宿主渲染
+
+如果只是开放编辑接口，这与 A2UI 的关系主要是领域能力抽象。但 Playbook Studio 还有一个更直接的共同点：[BoardResultSchema](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-schema.js#L49-L56) 将 Agent 的最终提案定义为一个带 kind 的联合类型，只接受六种结果。
+
+| Agent 结果类型 | 宿主如何呈现或处理 |
+|---|---|
+| edit | 展示战术图的变更预览，等待教练应用 |
+| editor | 按既有执行通道进入工作区预览、本机控件或交互流程 |
+| search | 用真实目录候选渲染搜索结果卡片 |
+| answer | 展示回答，必要时按已有对象高亮 |
+| clarify | 显示澄清内容及适用的候选对象 |
+| handoff | 进入独立的战局分析入口 |
+
+例如搜索 Madden 战术时，模型返回候选 ID 与推荐原因；Harness 会根据已经搜索出的候选检查 ID，[app.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/app.js#L1078-L1092) 用真实目录将它们映射为结果对象，[board-assistant.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/board-assistant.js#L716-L752) 再根据结果类型生成既有卡片、按钮或澄清交互。模型没有权力自行创建任意新的组件。
+
+这与 A2UI 的模板绑定很接近，只是两者的抽象层不同：
+
+| 对比维度 | Playbook Studio | Google A2UI + Decision Model |
+|---|---|---|
+| 已知候选 | 领域命令、语义参数、有限结果类型 | 注册的模板、组件及绑定候选 |
+| 语义决定 | LLM Loop 选择工具和结果类型 | 可专门通过概率型决策接口做模板/组件选择 |
+| 程序职责 | 计算、校验、预览、事务及实际页面渲染 | 复用模板、合成标准 A2UI 消息，客户端渲染 |
+| 开放空间 | 多步命令组合与自然语言解释 | 无匹配模板时回退到 Express 或文字 |
+| 接入边界 | 本项目自己的命令和展示契约 | 可供支持协议的不同客户端统一消费 |
+
+**这里不要混淆 Function Calling 与 A2UI。** 前者描述 Agent 能够调用什么业务能力，后者描述 Agent 如何向用户呈现可交互的界面。Playbook Studio 领域命令层属于前者，结果类型和宿主渲染层具有后者的架构思想；目前使用的是自有接口，并非 A2UI 标准消息。
+
+### 7.4 还可以从 Google 这篇文章借鉴什么？
+
+仔细看 [assistant-harness.js](https://github.com/TIMPICKLE/playbook-studio-web/blob/92b75fb9c2d04362d4da411916b1fcb242683a4e/web/assistant-harness.js#L140-L159) 的 LangGraph model 节点，主要链路仍由通用 LLM 接收可用工具说明、选择下一步操作并生成参数。虽然后续 schema 和执行器已经将输出变成可验证的有限空间，但**选择本身仍由通用 LLM 在循环中完成**；目前没有看到这条链路已经接入独立的 Decision Model 来处理这些选择。
+
+这恰好提供了一个不需要重构界面的优化切入点：在同一共享命令层前面，给常见单步操作增加一个可选的快路径。下面是建议实验，并非现有实现：
+
+| 用户请求 | 建议路径 | 注意事项 |
+|---|---|---|
+| 「暂停动画」「切换到 0.5 倍速」 | 可靠的确定性解析，或有限候选的语义路由 | 仍检查当前是否允许播放、是否存在未应用的预览等宿主约束 |
+| 「看一下 X 的路线」 | 语义分类 + 已核对的对象查询 | 不能猜测球员 ID；多个对象匹配则澄清 |
+| 「把那条路线改成 Post，再晚启动半秒」 | 若指代明确，可考虑有限命令组合；否则进 LLM Loop | 不能绕过完整试算、确认和事务校验 |
+| 「基于当前人员设计一套新的进攻战术」 | 完整 Agent Loop | 开放目标需要跨工具探索，不应强塞到预定义模板 |
+
+优先试点只读或低风险的本机控件，保持原有执行层不变；包含数据修改或未见意图的请求走原链路。验收时对同样的真实请求测量路由准确率、错路由、澄清/回退率、端到端 P50/P95 延迟和调用成本，并验证原来的预览、撤销及权限边界没有退化。若新增路由没有明显收益，就不要为了采用一个新名词增加复杂度。
+
+**我的结论：Playbook Studio 已经贯彻了 A2UI 背后的架构思想，不必为了 A2UI 重写现有 UI。可以进一步研究的，是把稳定且可枚举的选择从 LLM Loop 中拿出来，让开放探索和已有能力的直接执行分工更细。**
+
+### 7.5 再回到 DevOps Agent Chassis
+
+同样的原则可以延伸到公开的 [devops-agent-chassis](https://github.com/TIMPICKLE/devops-agent-chassis)：
 
 | 现有概念 | 可借鉴的扩展思路 |
 |---|---|

@@ -11,6 +11,7 @@
 
 | 日期 | 标题 | 关键词 |
 |---|---|---|
+| 2026-12-28 | [从 Agent Memory 到 Harness 自我优化：让 Agent 的经验产生复利](./posts/2026-12-28-dreaming-agent-harness-continuous-improvement.md) | `Agent Memory`, `Dreaming`, `Agent Harness`, `Evals`, `原创解读` |
 | 2026-12-28 | [从 A2UI 到 Agent Harness：把可枚举的决策从自由生成中剥离出来](./posts/2026-12-28-a2ui-decision-oriented-agent-harness.md) | `A2UI`, `Decision Model`, `Agent Harness`, `Generative UI`, `原创解读` |
 | 2026-12-24 | [从 WebMCP 到跨 Agent 协作：如何让任务跨会话继续执行？（Web-based agent collaboration with dots）](./posts/2026-12-24-webmcp-agent-collaboration-with-dots.md) | `WebMCP`, `Agent Collaboration`, `Durable Tasks`, `Idempotency`, `意译+解读` |
 | 2026-12-22 | [给 Agent 建个人知识库怎么选？从 Obsidian 文档图谱到 Claude 实体关系图谱的逻辑与场景拆解](./posts/2026-12-22-agent-personal-knowledge-base-obsidian-vs-claude-kg.md) | `Personal Knowledge Base`, `Obsidian`, `Knowledge Graph`, `Agentic Search` |
